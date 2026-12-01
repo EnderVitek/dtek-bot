@@ -190,19 +190,30 @@ def main():
     now = datetime.now(TZ)
     sent = [k for k in state.get("sent", [])
             if datetime.fromisoformat(k.split("|", 1)[1]) > now - timedelta(days=1)]
+
+    def hm(t):
+        return "24:00" if (t.hour == 0 and t.minute == 0) else t.strftime("%H:%M")
+
     for start, end in events:
+        # «Світло вимкнули» (в течение 20 минут после начала)
+        since = (now - start).total_seconds() / 60
+        key = f"start|{start.isoformat()}"
+        if 0 <= since <= 20 and now < end and key not in sent:
+            tg(f"🪫 ЕнергоВася вкрав світло (з {hm(start)} до {hm(end)})")
+            sent.append(key)
+
+        # Напоминания за 30 минут
         for kind, t in (("off", start), ("on", end)):
             if kind == "on" and horizon and end >= horizon:
                 continue
             minutes = (t - now).total_seconds() / 60
             key = f"{kind}|{t.isoformat()}"
             if 0 < minutes <= REMIND_MIN and key not in sent:
-                when = t.strftime("%H:%M")
                 n = max(1, round(minutes))
                 if kind == "off":
-                    tg(f"⏳ Через ~{n} хв відключення світла (о {when})")
+                    tg(f"⏳ Через ~{n} хв відключення світла (о {t.strftime('%H:%M')})")
                 else:
-                    tg(f"💡 Через ~{n} хв світло має з'явитися (о {when})")
+                    tg(f"💡 Через ~{n} хв світло має з'явитися (о {t.strftime('%H:%M')})")
                 sent.append(key)
     state["sent"] = sent
 
