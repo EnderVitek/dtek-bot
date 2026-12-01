@@ -26,6 +26,8 @@ HEADERS = {
     "Accept-Language": "uk-UA,uk;q=0.9",
 }
 
+KEYWORDS = ("відключен", "вимкнен", "знеструмлен", "аварій", "екстрен", "позапланов")
+
 
 def pretty(ts):
     d = datetime.fromtimestamp(ts, TZ)
@@ -33,12 +35,19 @@ def pretty(ts):
 
 
 def tg(text):
-    r = requests.post(
-        f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-        json={"chat_id": CHAT_ID, "text": text},
-        timeout=30,
-    )
-    r.raise_for_status()
+    for chat in CHAT_ID.split(","):
+        chat = chat.strip()
+        if not chat:
+            continue
+        try:
+            r = requests.post(
+                f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+                json={"chat_id": chat, "text": text},
+                timeout=30,
+            )
+            r.raise_for_status()
+        except Exception as e:
+            print(f"send to {chat} failed:", e, file=sys.stderr)
 
 
 def extract_json(html, marker):
@@ -59,6 +68,12 @@ def extract_banner(html):
     return re.sub(r"\s+", " ", text).strip()
 
 
+def filter_banner(text):
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    keep = [s for s in sentences if any(k in s.lower() for k in KEYWORDS)]
+    return " ".join(keep).replace(" електроенергії", "").strip()
+
+
 def pick_queue(groups):
     for key, val in groups.items():
         if re.search(rf"(?<!\d){re.escape(QUEUE)}$", key):
@@ -77,7 +92,6 @@ def merge(iv):
 
 
 def parse_day(hours):
-    """Ключ h = інтервал (h-1):00-h:00. Повертає (відключення, можливі) у хвилинах."""
     off, maybe = [], []
     for h in range(1, 25):
         v = hours.get(str(h), "yes")
@@ -137,7 +151,7 @@ def fetch():
         days[label] = summarize(off, maybe)
     if not days:
         raise RuntimeError(f"очередь {QUEUE} не найдена в данных")
-    return days, extract_banner(html), merge(events), horizon
+    return days, filter_banner(extract_banner(html)), merge(events), horizon
 
 
 def main():
@@ -170,17 +184,16 @@ def main():
 
     b_hash = hashlib.md5(banner.encode()).hexdigest() if banner else ""
     if b_hash and b_hash != state.get("banner"):
-        tg(f"🚨 Повідомлення на сайті ДТЕК (екстрені/аварійні):\n{banner[:1500]}")
+        tg(f"🚨 Повідомлення на сайті ДТЕК:\n{banner[:1500]}")
     state["banner"] = b_hash
 
-    # Нагадування за 30 хвилин до відключення і до включення
     now = datetime.now(TZ)
     sent = [k for k in state.get("sent", [])
             if datetime.fromisoformat(k.split("|", 1)[1]) > now - timedelta(days=1)]
     for start, end in events:
         for kind, t in (("off", start), ("on", end)):
             if kind == "on" and horizon and end >= horizon:
-                continue  # кінець відомого графіка: невідомо, коли реально ввімкнуть
+                continue
             minutes = (t - now).total_seconds() / 60
             key = f"{kind}|{t.isoformat()}"
             if 0 < minutes <= REMIND_MIN and key not in sent:
