@@ -4,6 +4,7 @@ import os
 import re
 import sys
 from datetime import datetime, timedelta
+from html import escape
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -26,7 +27,13 @@ HEADERS = {
     "Accept-Language": "uk-UA,uk;q=0.9",
 }
 
-KEYWORDS = ("відключен", "вимкнен", "знеструмлен", "аварій", "екстрен", "позапланов")
+# Категорії: ключ -> (слова для пошуку, іконка, назва, слово при завершенні)
+CATEGORIES = {
+    "emergency": (("екстрен",), "🚨", "ЕКСТРЕНІ ВІДКЛЮЧЕННЯ", "СКАСОВАНО"),
+    "accident": (("аварій",), "⚠️", "АВАРІЙНІ ВІДКЛЮЧЕННЯ", "ЗАВЕРШЕНО"),
+    "repair": (("ремонт",), "🔧", "РЕМОНТНІ РОБОТИ", "ЗАВЕРШЕНО"),
+}
+GENERAL_WORDS = ("відключен", "вимкнен", "знеструмлен")
 
 
 def pretty(ts):
@@ -42,7 +49,7 @@ def tg(text):
         try:
             r = requests.post(
                 f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                json={"chat_id": chat, "text": text},
+                json={"chat_id": chat, "text": text, "parse_mode": "HTML"},
                 timeout=30,
             )
             r.raise_for_status()
@@ -68,10 +75,22 @@ def extract_banner(html):
     return re.sub(r"\s+", " ", text).strip()
 
 
-def filter_banner(text):
+def classify(text):
+    """Розкладає текст плашки на загальне повідомлення і категорії."""
     sentences = re.split(r"(?<=[.!?])\s+", text)
-    keep = [s for s in sentences if any(k in s.lower() for k in KEYWORDS)]
-    return " ".join(keep).replace(" електроенергії", "").strip()
+    cats = {k: [] for k in CATEGORIES}
+    general = []
+    for s in sentences:
+        low = s.lower()
+        hit = False
+        for k, (words, _, _, _) in CATEGORIES.items():
+            if any(w in low for w in words):
+                cats[k].append(s)
+                hit = True
+        if not hit and any(w in low for w in GENERAL_WORDS):
+            general.append(s)
+    general_text = " ".join(general).replace(" електроенергії", "").strip()
+    return general_text, {k: " ".join(v).strip() for k, v in cats.items()}
 
 
 def pick_queue(groups):
@@ -151,19 +170,19 @@ def fetch():
         days[label] = summarize(off, maybe)
     if not days:
         raise RuntimeError(f"очередь {QUEUE} не найдена в данных")
-    return days, filter_banner(extract_banner(html)), merge(events), horizon
+    return days, extract_banner(html), merge(events), horizon
 
 
 def main():
     state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
 
     try:
-        days, banner, events, horizon = fetch()
+        days, banner_raw, events, horizon = fetch()
     except Exception as e:
         state["fails"] = state.get("fails", 0) + 1
         print("ERROR:", e, file=sys.stderr)
         if state["fails"] == 3:
-            tg(f"⚠️ Бот не може отримати графік ДТЕК вже 3 рази поспіль:\n{e}")
+            tg(f"⚠️ Бот не може отримати графік ДТЕК вже 3 рази поспіль:\n{escape(str(e))}")
         STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=1))
         return
 
@@ -171,6 +190,7 @@ def main():
         tg("✅ Зв'язок з сайтом ДТЕК відновлено.")
     state["fails"] = 0
 
+    # Зміни в графіку
     old_days = state.get("days")
     for day, text in days.items():
         before = (old_days or {}).get(day)
@@ -182,11 +202,26 @@ def main():
             tg(f"🔄 Черга {QUEUE}: ЗМІНА графіка на {day}\n\n"
                f"Було:\n{before}\n\nСтало:\n{text}")
 
-    b_hash = hashlib.md5(banner.encode()).hexdigest() if banner else ""
-    if b_hash and b_hash != state.get("banner"):
-        tg(f"🚨 Повідомлення на сайті ДТЕК:\n{banner[:1500]}")
-    state["banner"] = b_hash
+    # Плашка на сайті: загальне повідомлення + екстрені / аварійні / ремонтні
+    general, cats = classify(banner_raw)
 
+    g_hash = hashlib.md5(general.encode()).hexdigest() if general else ""
+    if g_hash and g_hash != state.get("banner"):
+        tg(f"🚨 <b>Повідомлення на сайті ДТЕК:</b>\n{escape(general[:1500])}")
+    state["banner"] = g_hash
+
+    old_cats = state.get("cats", {})
+    for key, text in cats.items():
+        old = old_cats.get(key, "")
+        _, icon, title, done = CATEGORIES[key]
+        if text and text != old:
+            tg(f"{icon} <b>ДТЕК: {title}</b>\n\n{escape(text[:1500])}")
+        elif old and not text:
+            tg(f"✅ <b>ДТЕК: {title} {done}</b>\n\n"
+               f"Слідкуйте за актуальними графіками відключень.")
+    state["cats"] = cats
+
+    # Нагадування і «світло вимкнули»
     now = datetime.now(TZ)
     sent = [k for k in state.get("sent", [])
             if datetime.fromisoformat(k.split("|", 1)[1]) > now - timedelta(days=1)]
@@ -195,14 +230,12 @@ def main():
         return "24:00" if (t.hour == 0 and t.minute == 0) else t.strftime("%H:%M")
 
     for start, end in events:
-        # «Світло вимкнули» (в течение 20 минут после начала)
         since = (now - start).total_seconds() / 60
         key = f"start|{start.isoformat()}"
         if 0 <= since <= 20 and now < end and key not in sent:
             tg(f"🪫 ЕнергоВася вкрав світло (з {hm(start)} до {hm(end)})")
             sent.append(key)
 
-        # Напоминания за 30 минут
         for kind, t in (("off", start), ("on", end)):
             if kind == "on" and horizon and end >= horizon:
                 continue
