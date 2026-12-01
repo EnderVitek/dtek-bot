@@ -3,7 +3,7 @@ import json
 import os
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -15,12 +15,21 @@ TOKEN = os.environ["TG_TOKEN"]
 CHAT_ID = os.environ["TG_CHAT_ID"]
 STATE_FILE = Path(os.environ.get("STATE_FILE", "state.json"))
 TZ = ZoneInfo("Europe/Kyiv")
+REMIND_MIN = 30
+
+MONTHS = ["січня", "лютого", "березня", "квітня", "травня", "червня",
+          "липня", "серпня", "вересня", "жовтня", "листопада", "грудня"]
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
     "Accept-Language": "uk-UA,uk;q=0.9",
 }
+
+
+def pretty(ts):
+    d = datetime.fromtimestamp(ts, TZ)
+    return f"{d.day} {MONTHS[d.month - 1]} {d.year}"
 
 
 def tg(text):
@@ -57,7 +66,18 @@ def pick_queue(groups):
     return None
 
 
-def summarize_day(hours):
+def merge(iv):
+    out = []
+    for a, b in sorted(iv):
+        if out and a <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
+def parse_day(hours):
+    """Ключ h = інтервал (h-1):00-h:00. Повертає (відключення, можливі) у хвилинах."""
     off, maybe = [], []
     for h in range(1, 25):
         v = hours.get(str(h), "yes")
@@ -70,21 +90,15 @@ def summarize_day(hours):
             off.append((s + 30, s + 60))
         elif v in ("maybe", "mfirst", "msecond"):
             maybe.append((s, s + 60))
+    return merge(off), merge(maybe)
 
-    def merge(iv):
-        out = []
-        for a, b in sorted(iv):
-            if out and a <= out[-1][1]:
-                out[-1] = (out[-1][0], max(out[-1][1], b))
-            else:
-                out.append((a, b))
-        return out
 
+def summarize(off, maybe):
     def fmt(m):
         return f"{m // 60:02d}:{m % 60:02d}"
 
-    lines = [f"🔴 {fmt(a)}–{fmt(b)}" for a, b in merge(off)]
-    lines += [f"🟡 {fmt(a)}–{fmt(b)} (можливо)" for a, b in merge(maybe)]
+    lines = [f"🔴 {fmt(a)}–{fmt(b)}" for a, b in off]
+    lines += [f"🟡 {fmt(a)}–{fmt(b)} (можливо)" for a, b in maybe]
     return "\n".join(lines) if lines else "🟢 відключень немає"
 
 
@@ -102,23 +116,35 @@ def fetch():
         raise RuntimeError("не нашёл график в HTML (сайт изменился или блокирует запрос)")
 
     days = {}
+    events = []
+    horizon = None
     for ts, groups in data.items():
         q = pick_queue(groups) if isinstance(groups, dict) else None
         if q is None:
             continue
-        label = (datetime.fromtimestamp(int(ts), TZ).strftime("%d.%m")
-                 if ts.isdigit() else ts)
-        days[label] = summarize_day(q)
+        off, maybe = parse_day(q)
+        if ts.isdigit():
+            label = pretty(int(ts))
+            base = datetime.fromtimestamp(int(ts), TZ).replace(
+                hour=0, minute=0, second=0, microsecond=0)
+            for a, b in off:
+                events.append((base + timedelta(minutes=a),
+                               base + timedelta(minutes=b)))
+            end = base + timedelta(days=1)
+            horizon = end if horizon is None else max(horizon, end)
+        else:
+            label = ts
+        days[label] = summarize(off, maybe)
     if not days:
         raise RuntimeError(f"очередь {QUEUE} не найдена в данных")
-    return days, extract_banner(html)
+    return days, extract_banner(html), merge(events), horizon
 
 
 def main():
     state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
 
     try:
-        days, banner = fetch()
+        days, banner, events, horizon = fetch()
     except Exception as e:
         state["fails"] = state.get("fails", 0) + 1
         print("ERROR:", e, file=sys.stderr)
@@ -146,6 +172,26 @@ def main():
     if b_hash and b_hash != state.get("banner"):
         tg(f"🚨 Повідомлення на сайті ДТЕК (екстрені/аварійні):\n{banner[:1500]}")
     state["banner"] = b_hash
+
+    # Нагадування за 30 хвилин до відключення і до включення
+    now = datetime.now(TZ)
+    sent = [k for k in state.get("sent", [])
+            if datetime.fromisoformat(k.split("|", 1)[1]) > now - timedelta(days=1)]
+    for start, end in events:
+        for kind, t in (("off", start), ("on", end)):
+            if kind == "on" and horizon and end >= horizon:
+                continue  # кінець відомого графіка: невідомо, коли реально ввімкнуть
+            minutes = (t - now).total_seconds() / 60
+            key = f"{kind}|{t.isoformat()}"
+            if 0 < minutes <= REMIND_MIN and key not in sent:
+                when = t.strftime("%H:%M")
+                n = max(1, round(minutes))
+                if kind == "off":
+                    tg(f"⏳ Через ~{n} хв відключення світла (о {when})")
+                else:
+                    tg(f"💡 Через ~{n} хв світло має з'явитися (о {when})")
+                sent.append(key)
+    state["sent"] = sent
 
     state["days"] = days
     STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=1))
